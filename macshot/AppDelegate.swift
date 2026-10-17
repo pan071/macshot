@@ -3595,6 +3595,55 @@ extension AppDelegate: OverlayWindowControllerDelegate {
             let clipped = localRect.intersection(NSRect(origin: .zero, size: other.screen.frame.size))
             other.setRemoteSelection(clipped.isEmpty ? .zero : clipped, fullRect: localRect)
         }
+
+        // 从副屏缩放选区结束后，同样按面积重新确定选区归属
+        overlayDidSettleSelection(primary)
+    }
+
+    /// 选区落定后按面积重新确定选区归属：选区主体落在其他屏幕时，把选区连同工具栏一起移交过去。
+    func overlayDidSettleSelection(_ controller: OverlayWindowController) {
+        // 延后到当前鼠标/键盘事件处理结束后再判定，避免在事件调用栈中切换选区归属与键盘焦点
+        DispatchQueue.main.async { [weak self, weak controller] in
+            guard let self, let controller else { return }
+            self.handOffSelectionToDominantScreenIfNeeded(from: controller)
+        }
+    }
+
+    /// 把选区移交给与选区相交面积最大的屏幕遮罩，使工具栏与可绘制区域跟随选区主体所在的屏幕。
+    ///
+    /// - Parameter owner: 当前持有选区的遮罩控制器
+    private func handOffSelectionToDominantScreenIfNeeded(from owner: OverlayWindowController) {
+        // 遮罩已拆除，或当前选区不满足移交条件（已有标注、特殊模式等）时保持原样
+        guard overlayControllers.contains(where: { $0 === owner }), owner.canHandOffSelection else { return }
+
+        // 换算选区的全局坐标
+        let ownerOrigin = owner.screen.frame.origin
+        let globalRect = owner.selectionRect.offsetBy(dx: ownerOrigin.x, dy: ownerOrigin.y)
+
+        /// 计算选区与指定遮罩所在屏幕相交部分的面积。
+        func overlapArea(with controller: OverlayWindowController) -> CGFloat {
+            let overlap = globalRect.intersection(controller.screen.frame)
+            return overlap.isNull ? 0 : overlap.width * overlap.height
+        }
+
+        // 只考虑已装载截图的其他屏幕，且相交面积必须严格大于当前屏幕，面积相同时保持原归属避免来回切换
+        let ownerArea = overlapArea(with: owner)
+        guard let target = overlayControllers
+            .filter({ $0 !== owner && $0.screenshotImage != nil })
+            .max(by: { overlapArea(with: $0) < overlapArea(with: $1) }),
+              overlapArea(with: target) > ownerArea
+        else { return }
+
+        // 把全局选区换算为目标屏幕的本地坐标并移交，移交失败时保留原选区
+        let targetOrigin = target.screen.frame.origin
+        let targetLocal = globalRect.offsetBy(dx: -targetOrigin.x, dy: -targetOrigin.y)
+        guard target.adoptHandedOffSelection(targetLocal, from: owner) else { return }
+        owner.clearSelection()
+
+        // 以目标屏幕的选区为准，重新同步其他屏幕（含原持有屏幕）的远端选区
+        overlayDidChangeSelection(target, globalRect: globalRect)
+        // 键盘焦点跟随选区，保证工具快捷键与 Esc/Enter 作用在新的持有屏幕上
+        target.makeKey()
     }
 
     func overlayCrossScreenImage(_ controller: OverlayWindowController) -> NSImage? {

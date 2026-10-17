@@ -34,10 +34,14 @@ protocol OverlayViewDelegate: AnyObject {
     func overlayViewRemoteSelectionDidFinish(_ rect: NSRect)
     func overlayViewDidRequestAddCapture()
     func overlayViewDidRequestRestoreLastSelection()
+    /// 选区拖选、移动或缩放结束后回调，供多屏场景按选区面积重新确定选区归属。
+    func overlayViewSelectionDidSettle(_ rect: NSRect)
 }
 
 extension OverlayViewDelegate {
     func overlayViewDidRequestRestoreLastSelection() {}
+    /// 默认不处理选区落定事件，编辑器等单视图场景无需关心多屏归属。
+    func overlayViewSelectionDidSettle(_ rect: NSRect) {}
 }
 
 /// An entry in the undo/redo history.
@@ -5548,6 +5552,8 @@ class OverlayView: NSView {
 
         isToolbarSelectionMoveActive = false
         hoveredTooltip = hoveredTooltipButtonView?.tooltipText
+        // 通过工具栏移动选区结束后同步远端选区，并按面积重新确定选区归属
+        notifySelectionSettled()
         needsDisplay = true
     }
 
@@ -5582,23 +5588,32 @@ class OverlayView: NSView {
             x: selectionRect.minX - bPad, y: selectionRect.minY - bPad,
             width: selectionRect.width + bPad * 2,
             height: selectionRect.height + titleBarH + bPad * 2)
-        let anchorRect: NSRect
+        // 跨屏选区会超出本屏范围，工具栏只按本屏可见部分定位，避免锚点落在其他屏幕时工具栏被挤到屏幕边缘；
+        // 单屏选区始终在本屏内，保持原有定位行为不变
+        let selectionCrossesScreen = !isEditorMode && !bounds.contains(selectionRect)
+        let visibleSelection = selectionRect.intersection(bounds)
+        let toolbarSelectionRect = selectionCrossesScreen && !visibleSelection.isEmpty
+            ? visibleSelection : selectionRect
+        let fullAnchorRect: NSRect
         if beautifyToolbarAnimProgress < 1.0 {
             let t = beautifyToolbarAnimProgress
             let eased = 1.0 - (1.0 - t) * (1.0 - t)
             let fromRect = beautifyToolbarAnimTarget ? selectionRect : expandedAnchor
             let toRect = beautifyToolbarAnimTarget ? expandedAnchor : selectionRect
-            anchorRect = NSRect(
+            fullAnchorRect = NSRect(
                 x: fromRect.minX + (toRect.minX - fromRect.minX) * eased,
                 y: fromRect.minY + (toRect.minY - fromRect.minY) * eased,
                 width: fromRect.width + (toRect.width - fromRect.width) * eased,
                 height: fromRect.height + (toRect.height - fromRect.height) * eased
             )
         } else if beautifyEnabled && !isScrollCapturing && !isRecording {
-            anchorRect = expandedAnchor
+            fullAnchorRect = expandedAnchor
         } else {
-            anchorRect = selectionRect
+            fullAnchorRect = selectionRect
         }
+        // 跨屏时把锚点裁剪到本屏可见范围，单屏时与原锚点一致
+        let visibleAnchor = fullAnchorRect.intersection(bounds)
+        let anchorRect = selectionCrossesScreen && !visibleAnchor.isEmpty ? visibleAnchor : fullAnchorRect
 
         let rightSize = rightStrip.frame.size
 
@@ -5638,7 +5653,7 @@ class OverlayView: NSView {
                 } else if rightFitsLeft {
                     rx = anchorRect.minX - rightSize.width - 6
                 } else {
-                    rx = selectionRect.maxX - rightSize.width - 6
+                    rx = toolbarSelectionRect.maxX - rightSize.width - 6
                 }
                 rx = max(bounds.minX + 4, min(rx, bounds.maxX - rightSize.width - 4))
 
@@ -5674,7 +5689,7 @@ class OverlayView: NSView {
             } else if aboveFits {
                 by = aboveY
             } else {
-                by = selectionRect.minY + optRowH + 6
+                by = toolbarSelectionRect.minY + optRowH + 6
                 by = max(bounds.minY + optRowH + 4, min(by, bounds.maxY - bottomSize.height - 4))
             }
 
@@ -6781,6 +6796,8 @@ class OverlayView: NSView {
                 var moved = selectionRect
                 moved.origin = NSPoint(x: point.x - dragOffset.x, y: point.y - dragOffset.y)
                 selectionRect = boundarySnappedMovedRect(moved, modifiers: event.modifierFlags)
+                // 移动过程中实时同步其他屏幕的远端选区显示
+                overlayDelegate?.overlayViewSelectionDidChange(selectionRect)
                 updateResolutionBox()
                 needsDisplay = true
             } else if isResizingSelection {
@@ -6964,6 +6981,8 @@ class OverlayView: NSView {
                 needsDisplay = true
             } else if isDraggingSelection {
                 isDraggingSelection = false
+                // 移动选区结束后同步远端选区，并按面积重新确定选区归属
+                notifySelectionSettled()
                 needsDisplay = true
             } else if isResizingSelection {
                 isResizingSelection = false
@@ -6973,6 +6992,8 @@ class OverlayView: NSView {
                 if let win = window {
                     updateCursorForPoint(convert(win.mouseLocationOutsideOfEventStream, from: nil))
                 }
+                // 缩放选区结束后同步远端选区，并按面积重新确定选区归属
+                notifySelectionSettled()
                 needsDisplay = true
             } else if let annotation = currentAnnotation {
                 finishAnnotation(annotation)
@@ -7117,6 +7138,8 @@ class OverlayView: NSView {
             overlayDelegate?.overlayViewDidFinishSelection(selectionRect)
         }
         hoveredSnapRect = nil
+        // 选区确定后同步远端选区，并在多屏场景下按面积重新确定选区归属
+        notifySelectionSettled()
         // Update cursor to match the selected tool (replaces resize cursor from dragging)
         if let win = window {
             let point = convert(win.mouseLocationOutsideOfEventStream, from: nil)
@@ -7311,6 +7334,8 @@ class OverlayView: NSView {
             overlayDelegate?.overlayViewDidFinishSelection(selectionRect)
         }
         hoveredSnapRect = nil
+        // 锚定选区确定后同样需要同步远端选区并重新确定选区归属
+        notifySelectionSettled()
         if let win = window {
             updateCursorForPoint(convert(win.mouseLocationOutsideOfEventStream, from: nil))
         }
@@ -8009,6 +8034,8 @@ class OverlayView: NSView {
         keyboardMoveSelectionShortcut = ""
         boundarySnapGuideX = nil
         boundarySnapGuideY = nil
+        // 快捷键移动选区结束后同步远端选区，并按面积重新确定选区归属
+        notifySelectionSettled()
         let moveButton = moveSelectionButtonView()
         moveButton?.isPressed = false
         moveButton?.needsDisplay = true
@@ -8601,6 +8628,8 @@ class OverlayView: NSView {
             // Clear any boundary-snap guide lines left from the move.
             boundarySnapGuideX = nil
             boundarySnapGuideY = nil
+            // 移动按钮拖动结束后同步远端选区，并按面积重新确定选区归属
+            notifySelectionSettled()
             needsDisplay = true
             moveButton?.isPressed = false
             moveButton?.needsDisplay = true
@@ -10360,6 +10389,56 @@ class OverlayView: NSView {
         showToolbars = false
         updateResolutionBox()  // remove the box (no selection)
         needsDisplay = true
+    }
+
+    /// 当前选区是否可以移交给其他屏幕的遮罩。
+    ///
+    /// 只有选区已确定、工具栏可见且尚未产生任何标注或编辑时才允许移交，
+    /// 避免标注坐标、马赛克/模糊预计算结果、窗口吸附截图等与屏幕绑定的数据在移交后错位；
+    /// 录制、滚动截图、翻译覆盖与文字输入过程中也不移交，保证这些流程始终由发起它们的遮罩负责。
+    var canHandOffSelectionToAnotherScreen: Bool {
+        // 编辑器窗口没有多屏遮罩概念，不参与移交
+        guard !isEditorMode, state == .selected, showToolbars else { return false }
+        // 录制、滚动截图、翻译覆盖等特殊模式由当前遮罩全程负责
+        guard !isRecording, !isScrollCapturing, !translateEnabled else { return false }
+        // 窗口吸附选区依赖当前屏幕单独抓取的窗口图像
+        guard !selectionIsWindowSnap, textEditView == nil else { return false }
+        // 已有标注、撤销记录或图像效果时不移交，避免编辑数据与屏幕截图错位
+        return annotations.isEmpty && undoStack.isEmpty && redoStack.isEmpty && !effectsActive
+    }
+
+    /// 接收其他屏幕遮罩移交过来的选区，并沿用来源遮罩的工具与美化设置，保证移交前后工具栏状态一致。
+    ///
+    /// - Parameters:
+    ///   - rect: 已换算为本视图本地坐标的选区
+    ///   - source: 移交选区的来源遮罩视图
+    func adoptHandedOffSelection(_ rect: NSRect, from source: OverlayView) {
+        // 沿用来源遮罩当前选中的工具与选区比例锁定
+        currentTool = source.currentTool
+        lockedAspect = source.lockedAspect
+        // 沿用来源遮罩本次会话中调整过的美化设置
+        beautifyEnabled = source.beautifyEnabled
+        beautifyStyleIndex = source.beautifyStyleIndex
+        beautifyMode = source.beautifyMode
+        beautifyPadding = source.beautifyPadding
+        beautifyCornerRadius = source.beautifyCornerRadius
+        beautifyShadowRadius = source.beautifyShadowRadius
+        customBeautifyBackground = source.customBeautifyBackground
+        beautifyBackgroundBlur = source.beautifyBackgroundBlur
+        // 本屏即将持有真实选区，清掉之前作为远端选区的显示
+        remoteSelectionRect = .zero
+        remoteSelectionFullRect = .zero
+        hoveredSnapRect = nil
+        cachedCompositedImage = nil
+        applySelection(rect)
+    }
+
+    /// 选区拖选、移动或缩放结束后通知外部：先同步其他屏幕的远端选区，再触发选区归属的重新判定。
+    private func notifySelectionSettled() {
+        // 同步其他屏幕的远端选区显示，保证跨屏拼图使用的是最终选区
+        overlayDelegate?.overlayViewSelectionDidChange(selectionRect)
+        // 交给外部按选区面积重新确定由哪块屏幕持有选区
+        overlayDelegate?.overlayViewSelectionDidSettle(selectionRect)
     }
 
     // MARK: - Tool options API (used by ToolOptionsRowView)

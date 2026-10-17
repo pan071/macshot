@@ -91,10 +91,14 @@ protocol OverlayWindowControllerDelegate: AnyObject {
     func overlayCrossScreenImage(_ controller: OverlayWindowController) -> NSImage?
     func overlayDidChangeSnapMode(_ controller: OverlayWindowController)
     func overlayDidRequestRestoreLastSelection(_ controller: OverlayWindowController)
+    /// 选区拖选、移动或缩放结束后回调，供外部按面积重新确定由哪块屏幕持有选区。
+    func overlayDidSettleSelection(_ controller: OverlayWindowController)
 }
 
 extension OverlayWindowControllerDelegate {
     func overlayDidRequestRestoreLastSelection(_ controller: OverlayWindowController) {}
+    /// 默认不处理选区落定事件。
+    func overlayDidSettleSelection(_ controller: OverlayWindowController) {}
 }
 
 /// Manages one fullscreen overlay per screen.
@@ -315,6 +319,25 @@ class OverlayWindowController {
 
     func clearSelection() {
         overlayView?.clearSelection()
+    }
+
+    /// 当前遮罩持有的选区是否可以移交给其他屏幕的遮罩。
+    var canHandOffSelection: Bool {
+        overlayView?.canHandOffSelectionToAnotherScreen ?? false
+    }
+
+    /// 接收其他屏幕遮罩移交过来的选区，并沿用来源遮罩的工具与美化设置。
+    ///
+    /// - Parameters:
+    ///   - rect: 已换算为本屏本地坐标的选区
+    ///   - source: 移交选区的来源遮罩控制器
+    /// - Returns: 是否成功接收选区；任一侧视图已被拆除时返回 false，调用方不得清除来源选区
+    @discardableResult
+    func adoptHandedOffSelection(_ rect: NSRect, from source: OverlayWindowController) -> Bool {
+        // 两侧视图都存在时才移交，避免来源或目标遮罩已被拆除
+        guard let view = overlayView, let sourceView = source.overlayView else { return false }
+        view.adoptHandedOffSelection(rect, from: sourceView)
+        return true
     }
 
     func refreshSnapMode() {
@@ -598,6 +621,11 @@ extension OverlayWindowController: OverlayViewDelegate {
             y: rect.origin.y + screenOrigin.y,
             width: rect.width, height: rect.height)
         overlayDelegate?.overlayDidChangeSelection(self, globalRect: globalRect)
+    }
+
+    /// 选区落定后转交 AppDelegate，按选区在各屏幕上的面积重新确定选区归属。
+    func overlayViewSelectionDidSettle(_ rect: NSRect) {
+        overlayDelegate?.overlayDidSettleSelection(self)
     }
 
     func overlayViewDidCancel() {
