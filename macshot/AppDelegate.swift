@@ -2668,7 +2668,9 @@ extension AppDelegate: OverlayWindowControllerDelegate {
         }
     }
 
-    private func stitchCrossScreenCapture(primary: OverlayWindowController, others: [OverlayWindowController]) -> NSImage? {
+    private func stitchCrossScreenCapture(
+        primary: OverlayWindowController, others: [OverlayWindowController], includeAnnotations: Bool
+    ) -> NSImage? {
         let primaryOrigin = primary.screen.frame.origin
         let primarySelRect = primary.selectionRect
         // Global selection rect
@@ -2719,6 +2721,20 @@ extension AppDelegate: OverlayWindowControllerDelegate {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = nsContext
             screenshot.draw(in: drawRect, from: .zero, operation: .copy, fraction: 1.0)
+            NSGraphicsContext.restoreGraphicsState()
+            cgCtx.restoreGState()
+        }
+
+        // 把持有方的标注合成到拼接图上，与单屏截图的输出保持一致
+        if includeAnnotations {
+            cgCtx.saveGState()
+            cgCtx.clip(to: CGRect(x: 0, y: 0, width: globalRect.width, height: globalRect.height))
+            // 标注坐标属于持有方本地坐标，平移后以选区左下角为输出原点
+            cgCtx.translateBy(x: -primarySelRect.origin.x, y: -primarySelRect.origin.y)
+            let nsContext = NSGraphicsContext(cgContext: cgCtx, flipped: false)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = nsContext
+            primary.drawAnnotationsForExport(in: nsContext)
             NSGraphicsContext.restoreGraphicsState()
             cgCtx.restoreGState()
         }
@@ -3539,6 +3555,8 @@ extension AppDelegate: OverlayWindowControllerDelegate {
             other.setRemoteSelection(.zero)
             other.clearAutoTranslateOverlayMode()
         }
+        // 新选区由当前屏幕持有，重建跨屏镜像关联
+        updateCrossScreenLinks(owner: controller)
     }
 
     func overlayDidChangeSelection(_ controller: OverlayWindowController, globalRect: NSRect) {
@@ -3550,6 +3568,8 @@ extension AppDelegate: OverlayWindowControllerDelegate {
             let clipped = localRect.intersection(NSRect(origin: .zero, size: other.screen.frame.size))
             other.setRemoteSelection(clipped.isEmpty ? .zero : clipped, fullRect: localRect)
         }
+        // 远端选区变化后同步镜像标注与事件转发的关联
+        updateCrossScreenLinks(owner: controller)
     }
 
     func overlayDidRemoteResizeSelection(_ controller: OverlayWindowController, globalRect: NSRect) {
@@ -3570,6 +3590,8 @@ extension AppDelegate: OverlayWindowControllerDelegate {
             let clipped = localRect.intersection(NSRect(origin: .zero, size: other.screen.frame.size))
             other.setRemoteSelection(clipped.isEmpty ? .zero : clipped, fullRect: localRect)
         }
+        // 副屏缩放过程中同步镜像标注与事件转发的关联
+        updateCrossScreenLinks(owner: primary)
     }
 
     func overlayDidFinishRemoteResize(_ controller: OverlayWindowController, globalRect: NSRect) {
@@ -3596,8 +3618,32 @@ extension AppDelegate: OverlayWindowControllerDelegate {
             other.setRemoteSelection(clipped.isEmpty ? .zero : clipped, fullRect: localRect)
         }
 
+        // 副屏缩放结束后同步镜像标注与事件转发的关联
+        updateCrossScreenLinks(owner: primary)
         // 从副屏缩放选区结束后，同样按面积重新确定选区归属
         overlayDidSettleSelection(primary)
+    }
+
+    /// 按各屏幕当前的远端选区，重建跨屏选区持有方与镜像屏幕之间的关联。
+    ///
+    /// 存在远端选区的屏幕会镜像绘制持有方的标注，并把远端选区内的鼠标事件转发给持有方；
+    /// 持有方重绘时刷新这些镜像屏幕。
+    ///
+    /// - Parameter owner: 当前持有选区的遮罩控制器
+    private func updateCrossScreenLinks(owner: OverlayWindowController) {
+        var mirrors: [OverlayWindowController] = []
+        for other in overlayControllers where other !== owner {
+            // 只有确实显示了远端选区的屏幕才与持有方建立关联
+            let remote = other.remoteSelectionRect
+            let showsRemoteSelection = remote.width >= 1 && remote.height >= 1
+            other.setCrossScreenOwner(showsRemoteSelection ? owner : nil)
+            if showsRemoteSelection {
+                mirrors.append(other)
+            }
+        }
+        // 持有方自身不再镜像其他屏幕
+        owner.setCrossScreenOwner(nil)
+        owner.setCrossScreenMirrors(mirrors)
     }
 
     /// 选区落定后按面积重新确定选区归属：选区主体落在其他屏幕时，把选区连同工具栏一起移交过去。
@@ -3646,10 +3692,10 @@ extension AppDelegate: OverlayWindowControllerDelegate {
         target.makeKey()
     }
 
-    func overlayCrossScreenImage(_ controller: OverlayWindowController) -> NSImage? {
+    func overlayCrossScreenImage(_ controller: OverlayWindowController, includeAnnotations: Bool) -> NSImage? {
         let others = overlayControllers.filter { $0 !== controller && $0.remoteSelectionRect.width >= 1 && $0.remoteSelectionRect.height >= 1 }
         guard !others.isEmpty else { return nil }
-        return stitchCrossScreenCapture(primary: controller, others: others)
+        return stitchCrossScreenCapture(primary: controller, others: others, includeAnnotations: includeAnnotations)
     }
 
     func overlayDidChangeSnapMode(_ controller: OverlayWindowController) {

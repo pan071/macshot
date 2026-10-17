@@ -178,6 +178,22 @@ class OverlayView: NSView {
     var remoteSelectionRect: NSRect = .zero
     /// The full (unclipped) remote selection in this view's local coords — used for resize anchor calculation.
     var remoteSelectionFullRect: NSRect = .zero
+    /// 跨屏选区的持有方视图：本屏只显示远端选区时，用于镜像绘制持有方的标注并转发鼠标事件。
+    private(set) weak var crossScreenOwnerView: OverlayView?
+    /// 持有方本地坐标换算到本视图本地坐标需要叠加的偏移量（持有方屏幕原点 - 本屏原点）。
+    private var crossScreenOwnerOffset: NSPoint = .zero
+    /// 镜像显示本视图跨屏选区的其他屏幕视图，本视图重绘时同步刷新它们的镜像标注。
+    private let crossScreenMirrorViews = NSHashTable<OverlayView>.weakObjects()
+    /// 当前鼠标按下-拖动-松开序列是否正转发给跨屏选区持有方。
+    private var isForwardingPointerToCrossScreenOwner = false
+    /// 本屏远端选区内表情贴纸的悬停预览位置（本屏本地坐标），持有方当前工具为贴纸时有效。
+    private var crossScreenStampPreviewPoint: NSPoint?
+    /// 本屏取色器的悬停预览位置（本屏本地坐标），持有方当前工具为取色器时有效。
+    private var crossScreenColorSamplerPoint: NSPoint?
+    /// 本屏取色器在悬停位置取到的颜色，在鼠标事件中计算并缓存，draw 中只读取不重新取色。
+    private var crossScreenColorSamplerResult: (color: NSColor, hex: String)?
+    /// 本屏作为镜像屏幕跟随持有方反转颜色前的原始截图；未反转时为 nil。
+    private var crossScreenUninvertedScreenshot: NSImage?
     private var isResizingRemoteSelection: Bool = false
     private var remoteResizeHandle: ResizeHandle = .none
     private var remoteResizeAnchor: NSPoint = .zero  // the fixed corner during remote resize
@@ -230,6 +246,8 @@ class OverlayView: NSView {
                 // Whole-stack replacement (for example, restored annotations).
                 undoStateIdentities = (0...undoStack.count).map { _ in UUID() }
             }
+            // 反转颜色及其撤销/重做都会改变撤销栈，借此把反转状态同步给跨屏镜像屏幕
+            syncCrossScreenInversionToMirrors()
             onContentChanged?()
         }
     }
@@ -1205,6 +1223,11 @@ class OverlayView: NSView {
             return
         }
 
+        // 跨屏选区：本屏为持有方时清掉镜像屏幕的悬停预览，本屏为镜像方时更新本屏的贴纸与取色预览
+        clearCrossScreenMirrorPreviews()
+        updateCrossScreenStampPreview(at: point)
+        updateCrossScreenColorSamplerPreview(at: point)
+
         // Stamp cursor preview — track in view coords (same as annotations)
         if currentTool == .stamp && currentStampImage != nil && state == .selected && !isRecording
             && !showBeautifyInOptionsRow
@@ -1740,6 +1763,8 @@ class OverlayView: NSView {
         super.draw(dirtyRect)
 
         guard let context = NSGraphicsContext.current else { return }
+        // 跨屏选区持有方重绘时，同步刷新其他屏幕上的镜像标注
+        invalidateCrossScreenMirrors()
 
         // In editor mode: dark background, draw image centered at natural size (no stretch).
         // selectionRect stays at (0, 0, imgW, imgH) — annotations always use image-relative coords.
@@ -1801,6 +1826,8 @@ class OverlayView: NSView {
                 }
                 context.restoreGraphicsState()
             }
+            // 镜像绘制跨屏选区持有方的标注
+            drawCrossScreenOwnerAnnotations(in: context)
             // Purple border for remote selection
             let remoteBorder = NSBezierPath(rect: remoteSelectionRect)
             remoteBorder.lineWidth = 2.0
@@ -1810,6 +1837,9 @@ class OverlayView: NSView {
             // Resize handles for remote selection
             drawRemoteResizeHandles()
         }
+
+        // 持有方为取色器时，在本屏绘制取色预览
+        drawCrossScreenColorSamplerPreview()
 
         // Draw clear selection region
         if state != .idle && selectionRect.width >= 1 && selectionRect.height >= 1 {
@@ -3500,6 +3530,15 @@ class OverlayView: NSView {
     /// Sample the visible canvas color at `canvasPoint` and draw a live preview.
     private func drawColorSamplerPreview(at canvasPoint: NSPoint) {
         guard let result = sampleCanvasColor(at: canvasPoint) else { return }
+        drawColorSamplerLabel(result, at: canvasPoint)
+    }
+
+    /// 在指定位置旁绘制取色结果标签：色块、十六进制色值与右键复制提示。
+    ///
+    /// - Parameters:
+    ///   - result: 取到的颜色与十六进制色值
+    ///   - canvasPoint: 取色位置，标签显示在其右下方
+    private func drawColorSamplerLabel(_ result: (color: NSColor, hex: String), at canvasPoint: NSPoint) {
         let sampledColor = result.color
         let hexStr = result.hex
 
@@ -3601,6 +3640,13 @@ class OverlayView: NSView {
             in: CGRect(
                 x: -CGFloat(cgX), y: -(CGFloat(cgImage.height) - 1 - CGFloat(cgY)),
                 width: CGFloat(cgImage.width), height: CGFloat(cgImage.height)))
+        return Self.sampledColor(fromSinglePixelContext: ctx)
+    }
+
+    /// 从 1×1 的 sRGB 预乘位图上下文读取像素，返回不透明颜色与十六进制色值；像素完全透明时返回 nil。
+    ///
+    /// - Parameter ctx: 已绘制目标像素的 1×1 sRGB（premultipliedLast）位图上下文
+    private static func sampledColor(fromSinglePixelContext ctx: CGContext) -> (color: NSColor, hex: String)? {
         guard let data = ctx.data else { return nil }
         let ptr = data.assumingMemoryBound(to: UInt8.self)
         let a = CGFloat(ptr[3]) / 255
@@ -3614,6 +3660,24 @@ class OverlayView: NSView {
         let color = NSColor(
             srgbRed: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1)
         return (color, hex)
+    }
+
+    /// 把取色器取到的颜色设为当前绘制颜色，并按需写入选中的自定义颜色槽位。
+    ///
+    /// - Parameter color: 取到的颜色
+    private func applySampledColor(_ color: NSColor) {
+        currentColor = color
+        currentColorOpacity = 1.0
+        OverlayView.lastUsedOpacity = 1.0
+        UserDefaults.standard.set(1.0, forKey: "lastUsedColorOpacity")
+        // Also save to selected custom slot
+        if selectedColorSlot >= 0 && selectedColorSlot < customColors.count {
+            customColors[selectedColorSlot] = color.withAlphaComponent(1.0)
+            saveCustomColors()
+            // Advance to next slot for rapid collection
+            let nextSlot = selectedColorSlot + 1
+            if nextSlot < customColors.count { selectedColorSlot = nextSlot }
+        }
     }
 
     // MARK: - Editor Image Transforms
@@ -6115,6 +6179,12 @@ class OverlayView: NSView {
                     remoteResizeAnchor = anchorForHandle(remoteHandle, in: remoteSelectionFullRect)
                     return
                 }
+                // 持有方为取色器时，在本屏取色（按住 Control 点击等同右键复制色值）
+                if handleCrossScreenColorSamplerClick(at: point, copyHex: event.modifierFlags.contains(.control)) {
+                    return
+                }
+                // 远端选区内的点击转发给跨屏选区持有方，使本屏部分同样可以绘制标注
+                _ = beginForwardingPointerToCrossScreenOwner(event, at: point)
                 return
             }
             // Always start a drag — snap is resolved in mouseUp if no real drag occurred
@@ -6195,6 +6265,11 @@ class OverlayView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        // 正在转发给跨屏选区持有方时，本屏不处理拖动
+        if isForwardingPointerToCrossScreenOwner {
+            forwardPointerToCrossScreenOwner(event)
+            return
+        }
         let point = convert(event.locationInWindow, from: nil)
 
         // Cancel long-press timer if the user moved more than 3px (they're drawing, not selecting)
@@ -6851,6 +6926,11 @@ class OverlayView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        // 正在转发给跨屏选区持有方时，由持有方完成本次标注
+        if isForwardingPointerToCrossScreenOwner {
+            forwardPointerToCrossScreenOwner(event)
+            return
+        }
         spaceRepositioning = false
 
         // Any drag that used boundary snap is ending — clear its guide lines.
@@ -7367,6 +7447,10 @@ class OverlayView: NSView {
         if isAnchoredSelecting {
             updateSelectionRect(to: point, shiftHeld: event.modifierFlags.contains(.shift), modifiers: event.modifierFlags)
             commitAnchoredSelection()
+            return
+        }
+        // 持有方为取色器时，在本屏右键复制色值，而不是开始新的锚定选区
+        if handleCrossScreenColorSamplerClick(at: point, copyHex: true) {
             return
         }
         if state == .idle && shouldAllowNewSelection() {
@@ -9028,18 +9112,7 @@ class OverlayView: NSView {
         // Note: point is already in canvas space (converted by caller).
         if currentTool == .colorSampler {
             if let result = sampleCanvasColor(at: point) {
-                currentColor = result.color
-                currentColorOpacity = 1.0
-                OverlayView.lastUsedOpacity = 1.0
-                UserDefaults.standard.set(1.0, forKey: "lastUsedColorOpacity")
-                // Also save to selected custom slot
-                if selectedColorSlot >= 0 && selectedColorSlot < customColors.count {
-                    customColors[selectedColorSlot] = result.color.withAlphaComponent(1.0)
-                    saveCustomColors()
-                    // Advance to next slot for rapid collection
-                    let nextSlot = selectedColorSlot + 1
-                    if nextSlot < customColors.count { selectedColorSlot = nextSlot }
-                }
+                applySampledColor(result.color)
                 showOverlayError(String(format: L("Set color %@"), result.hex))
                 needsDisplay = true
             }
@@ -10441,6 +10514,433 @@ class OverlayView: NSView {
         overlayDelegate?.overlayViewSelectionDidSettle(selectionRect)
     }
 
+    // region 跨屏选区标注镜像与鼠标事件转发
+
+    /// 可以从其他屏幕转发鼠标事件的标注工具：只依赖坐标、不依赖本屏截图像素或输入框视图。
+    ///
+    /// 文字（输入框挂在持有方窗口内）、马赛克/模糊/放大镜（只能取到持有方屏幕截图）、取色等工具不参与转发。
+    private static let crossScreenForwardableTools: Set<AnnotationTool> = [
+        .pencil, .line, .arrow, .rectangle, .filledRectangle, .ellipse,
+        .marker, .number, .measure, .select, .highlight, .stamp,
+    ]
+
+    /// 设置本屏远端选区对应的持有方视图。
+    ///
+    /// - Parameters:
+    ///   - owner: 持有跨屏选区的视图；本屏没有远端选区时传 nil
+    ///   - offset: 持有方本地坐标换算到本视图本地坐标需要叠加的偏移量
+    func setCrossScreenOwner(_ owner: OverlayView?, offset: NSPoint) {
+        // 不再镜像任何持有方时，恢复跟随反转前的原始截图
+        if owner == nil {
+            applyCrossScreenInversion(false)
+        }
+        // 关联未变化时不重复重绘，拖动选区时该方法会被频繁调用
+        guard owner !== crossScreenOwnerView || offset != crossScreenOwnerOffset else { return }
+        // 持有方变化时结束未完成的转发并清掉悬停预览，避免把后续操作发给错误的视图
+        if owner !== crossScreenOwnerView {
+            isForwardingPointerToCrossScreenOwner = false
+            crossScreenStampPreviewPoint = nil
+            crossScreenColorSamplerPoint = nil
+            crossScreenColorSamplerResult = nil
+        }
+        crossScreenOwnerView = owner
+        crossScreenOwnerOffset = offset
+        needsDisplay = true
+    }
+
+    /// 设置镜像显示本视图跨屏选区的其他屏幕视图。
+    ///
+    /// - Parameter views: 当前存在远端选区、需要镜像本视图标注的屏幕视图
+    func setCrossScreenMirrorViews(_ views: [OverlayView]) {
+        crossScreenMirrorViews.removeAllObjects()
+        // 弱引用保存，遮罩拆除后自动失效
+        for view in views where view !== self {
+            crossScreenMirrorViews.add(view)
+        }
+        // 新加入的镜像屏幕需要跟随当前的反转颜色状态
+        syncCrossScreenInversionToMirrors()
+    }
+
+    /// 本视图重绘时刷新各镜像屏幕的远端选区区域，使标注变化同步显示到其他屏幕。
+    private func invalidateCrossScreenMirrors() {
+        for mirror in crossScreenMirrorViews.allObjects where mirror.crossScreenOwnerView === self {
+            // 只刷新远端选区附近区域，减少整屏重绘
+            let remote = mirror.remoteSelectionRect
+            guard remote.width >= 1, remote.height >= 1 else { continue }
+            mirror.setNeedsDisplay(remote.insetBy(dx: -4, dy: -4))
+        }
+    }
+
+    /// 当前视图作为跨屏选区持有方时，是否接受其他屏幕上的标注、取色等操作。
+    private var acceptsCrossScreenInteraction: Bool {
+        // 只在覆盖层未缩放的已选区状态下处理，保证屏幕坐标与画布坐标一一对应
+        guard !isEditorMode, state == .selected, showToolbars, zoomLevel == 1 else { return false }
+        // 录制、滚动截图、文字输入与取色轮弹出期间不处理
+        return !isRecording && !isScrollCapturing && textEditView == nil && !colorWheel.isVisible
+    }
+
+    /// 当前视图作为跨屏选区持有方时，是否接受其他屏幕转发过来的鼠标事件。
+    var acceptsCrossScreenPointerForwarding: Bool {
+        acceptsCrossScreenInteraction && Self.crossScreenForwardableTools.contains(currentTool)
+    }
+
+    /// 持有方当前工具为取色器时返回持有方，供本屏在整块屏幕范围内取色。
+    private var crossScreenColorSamplerOwner: OverlayView? {
+        // 本屏必须正在显示持有方的远端选区
+        guard state == .idle, remoteSelectionRect.width >= 1, remoteSelectionRect.height >= 1,
+              let owner = crossScreenOwnerView, owner.currentTool == .colorSampler,
+              owner.acceptsCrossScreenInteraction
+        else { return nil }
+        return owner
+    }
+
+    /// 把本屏收到的鼠标事件换算为持有方窗口内的同类事件。
+    ///
+    /// - Parameters:
+    ///   - event: 本屏收到的原始鼠标事件
+    ///   - owner: 跨屏选区持有方视图
+    /// - Returns: 坐标已换算到持有方窗口的事件；持有方窗口不存在或事件构造失败时返回 nil
+    private func crossScreenForwardedEvent(from event: NSEvent, to owner: OverlayView) -> NSEvent? {
+        guard let ownerWindow = owner.window else { return nil }
+        // 本屏本地坐标 → 持有方本地坐标 → 持有方窗口坐标
+        let localPoint = convert(event.locationInWindow, from: nil)
+        let ownerLocalPoint = NSPoint(
+            x: localPoint.x - crossScreenOwnerOffset.x,
+            y: localPoint.y - crossScreenOwnerOffset.y)
+        let ownerWindowPoint = owner.convert(ownerLocalPoint, to: nil)
+        // 保留原事件的修饰键、时间戳、点击次数与压感，只替换坐标与目标窗口
+        return NSEvent.mouseEvent(
+            with: event.type,
+            location: ownerWindowPoint,
+            modifierFlags: event.modifierFlags,
+            timestamp: event.timestamp,
+            windowNumber: ownerWindow.windowNumber,
+            context: nil,
+            eventNumber: event.eventNumber,
+            clickCount: event.clickCount,
+            pressure: event.pressure)
+    }
+
+    /// 在本屏远端选区内按下鼠标时，尝试把这次按下-拖动-松开序列转发给跨屏选区持有方。
+    ///
+    /// - Parameters:
+    ///   - event: 本屏收到的鼠标按下事件
+    ///   - point: 本屏本地坐标下的按下位置
+    /// - Returns: 已开始转发时返回 true
+    private func beginForwardingPointerToCrossScreenOwner(_ event: NSEvent, at point: NSPoint) -> Bool {
+        // 只处理落在远端选区内、且持有方当前工具支持转发的点击
+        guard remoteSelectionRect.contains(point),
+              let owner = crossScreenOwnerView,
+              owner.acceptsCrossScreenPointerForwarding,
+              let forwarded = crossScreenForwardedEvent(from: event, to: owner)
+        else { return false }
+        isForwardingPointerToCrossScreenOwner = true
+        owner.mouseDown(with: forwarded)
+        return true
+    }
+
+    /// 把转发序列中的拖动或松开事件交给持有方；松开时结束转发并把键盘焦点交还持有方。
+    ///
+    /// - Parameter event: 本屏收到的拖动或松开事件
+    private func forwardPointerToCrossScreenOwner(_ event: NSEvent) {
+        // 持有方已拆除时直接结束转发
+        guard let owner = crossScreenOwnerView else {
+            isForwardingPointerToCrossScreenOwner = false
+            return
+        }
+        if let forwarded = crossScreenForwardedEvent(from: event, to: owner) {
+            if event.type == .leftMouseUp {
+                owner.mouseUp(with: forwarded)
+            } else {
+                owner.mouseDragged(with: forwarded)
+            }
+        }
+        guard event.type == .leftMouseUp else { return }
+        isForwardingPointerToCrossScreenOwner = false
+        // 键盘焦点交还持有方，保证撤销、Esc、Enter 与工具快捷键作用在持有选区的屏幕上
+        owner.window?.makeKeyAndOrderFront(nil)
+        owner.window?.makeFirstResponder(owner)
+    }
+
+    /// 在本屏远端选区内镜像绘制跨屏选区持有方的标注，使两块屏幕上看到的标注保持一致。
+    ///
+    /// - Parameter context: 当前绘制上下文
+    private func drawCrossScreenOwnerAnnotations(in context: NSGraphicsContext) {
+        // 持有方未缩放且处于已选区状态时才镜像，避免与持有方的缩放变换不一致
+        guard let owner = crossScreenOwnerView, owner.state == .selected, owner.zoomLevel == 1,
+              !owner.isEditorMode, !owner.isRecording, !owner.isScrollCapturing
+        else { return }
+        let ownerAnnotations = owner.annotations
+        let liveAnnotation = owner.currentAnnotation
+        guard !ownerAnnotations.isEmpty || liveAnnotation != nil || crossScreenStampPreviewPoint != nil else { return }
+
+        context.saveGraphicsState()
+        // 只在本屏远端选区范围内绘制，其余部分由持有方自己显示
+        NSBezierPath(rect: remoteSelectionRect).setClip()
+        // 贴纸悬停预览使用本屏本地坐标，先于坐标平移绘制
+        drawCrossScreenStampPreview(owner: owner)
+        // 把持有方本地坐标平移到本屏本地坐标
+        let transform = NSAffineTransform()
+        transform.translateX(by: crossScreenOwnerOffset.x, yBy: crossScreenOwnerOffset.y)
+        transform.concat()
+        // 与持有方显示顺序一致：马赛克 → 聚光灯遮罩 → 其他标注 → 正在绘制的标注
+        for annotation in ownerAnnotations where annotation.tool == .pixelate {
+            annotation.draw(in: context)
+        }
+        let liveHighlight = liveAnnotation?.tool == .highlight ? liveAnnotation : nil
+        Annotation.drawHighlightDim(for: ownerAnnotations, extra: liveHighlight, in: owner.highlightDimBounds)
+        for annotation in ownerAnnotations where annotation.tool != .pixelate {
+            annotation.draw(in: context)
+        }
+        liveAnnotation?.draw(in: context)
+        // 选中标注的编辑控件同样镜像，配合事件转发即可在本屏直接拖动、缩放或删除
+        let selected = owner.selectedAnnotations
+        for annotation in selected {
+            owner.drawAnnotationControls(for: annotation, fullControls: selected.count == 1)
+        }
+        context.restoreGraphicsState()
+    }
+
+    /// 在本屏远端选区内悬停时，按持有方的贴纸设置更新半透明预览位置。
+    ///
+    /// - Parameter point: 本屏本地坐标下的鼠标位置
+    private func updateCrossScreenStampPreview(at point: NSPoint) {
+        var previewPoint: NSPoint?
+        // 只在远端选区内、且持有方当前工具为贴纸并允许转发时显示预览
+        if state == .idle, remoteSelectionRect.contains(point),
+           let owner = crossScreenOwnerView, owner.acceptsCrossScreenPointerForwarding,
+           owner.currentTool == .stamp, owner.currentStampImage != nil, !owner.showBeautifyInOptionsRow {
+            // 悬停在已有贴纸上时不显示预览，与持有方一致（点击会选中该贴纸而不是新放一个）
+            let ownerPoint = NSPoint(x: point.x - crossScreenOwnerOffset.x, y: point.y - crossScreenOwnerOffset.y)
+            let hoveringStamp = owner.annotations.contains { $0.tool == .stamp && $0.hitTest(point: ownerPoint) }
+            previewPoint = hoveringStamp ? nil : point
+            // 鼠标已移到本屏，清掉持有方屏幕边缘残留的预览
+            if previewPoint != nil {
+                owner.clearStampPreview()
+            }
+        }
+        guard previewPoint != crossScreenStampPreviewPoint else { return }
+        crossScreenStampPreviewPoint = previewPoint
+        // 只刷新远端选区附近区域
+        setNeedsDisplay(remoteSelectionRect.insetBy(dx: -4, dy: -4))
+    }
+
+    /// 本视图作为持有方收到鼠标移动时，清掉各镜像屏幕上残留的贴纸与取色预览。
+    private func clearCrossScreenMirrorPreviews() {
+        for mirror in crossScreenMirrorViews.allObjects {
+            if mirror.crossScreenStampPreviewPoint != nil {
+                mirror.crossScreenStampPreviewPoint = nil
+                mirror.setNeedsDisplay(mirror.remoteSelectionRect.insetBy(dx: -4, dy: -4))
+            }
+            if let samplerPoint = mirror.crossScreenColorSamplerPoint {
+                mirror.crossScreenColorSamplerPoint = nil
+                mirror.crossScreenColorSamplerResult = nil
+                mirror.setNeedsDisplay(Self.colorSamplerPreviewDirtyRect(around: samplerPoint))
+            }
+        }
+    }
+
+    /// 清除本视图的贴纸悬停预览，鼠标移到其他屏幕时由镜像屏幕调用。
+    private func clearStampPreview() {
+        guard stampPreviewPoint != nil else { return }
+        stampPreviewPoint = nil
+        needsDisplay = true
+    }
+
+    /// 在本屏远端选区内绘制持有方当前贴纸的半透明悬停预览，尺寸与持有方的预览一致。
+    ///
+    /// - Parameter owner: 跨屏选区持有方视图
+    private func drawCrossScreenStampPreview(owner: OverlayView) {
+        guard let previewPoint = crossScreenStampPreviewPoint, let image = owner.currentStampImage else { return }
+        // 与持有方相同的宽高计算：长边等于贴纸尺寸
+        let stampSize = owner.currentStampSize
+        let aspect = image.size.width / max(image.size.height, 1)
+        let width = aspect >= 1 ? stampSize : stampSize * aspect
+        let height = aspect >= 1 ? stampSize / aspect : stampSize
+        let previewRect = NSRect(
+            x: previewPoint.x - width / 2, y: previewPoint.y - height / 2, width: width, height: height)
+        image.draw(
+            in: previewRect, from: .zero, operation: .sourceOver, fraction: 0.5,
+            respectFlipped: true, hints: nil)
+    }
+
+    /// 取色预览标签需要刷新的区域：以取色位置为中心、覆盖右下方标签的范围。
+    ///
+    /// - Parameter point: 取色位置
+    private static func colorSamplerPreviewDirtyRect(around point: NSPoint) -> NSRect {
+        NSRect(x: point.x - 200, y: point.y - 200, width: 400, height: 400)
+    }
+
+    /// 持有方为取色器时，跟随本屏鼠标更新取色预览位置与取色结果，并清掉持有方屏幕上残留的预览。
+    ///
+    /// 取色需要切换到临时位图上下文绘制，必须在鼠标事件中完成；draw 中切换绘图上下文后再排版文字会导致崩溃。
+    ///
+    /// - Parameter point: 本屏本地坐标下的鼠标位置
+    private func updateCrossScreenColorSamplerPreview(at point: NSPoint) {
+        let owner = crossScreenColorSamplerOwner
+        let previewPoint: NSPoint? = owner != nil && bounds.contains(point) ? point : nil
+        guard previewPoint != crossScreenColorSamplerPoint else { return }
+        // 刷新旧预览与新预览所在区域
+        if let oldPoint = crossScreenColorSamplerPoint {
+            setNeedsDisplay(Self.colorSamplerPreviewDirtyRect(around: oldPoint))
+        }
+        if let newPoint = previewPoint {
+            setNeedsDisplay(Self.colorSamplerPreviewDirtyRect(around: newPoint))
+            // 鼠标已移到本屏，清掉持有方屏幕边缘残留的取色预览
+            owner?.clearColorSamplerPreview()
+        }
+        crossScreenColorSamplerPoint = previewPoint
+        // 在鼠标事件中完成取色并缓存，供 draw 直接绘制标签
+        if let newPoint = previewPoint, let owner {
+            crossScreenColorSamplerResult = sampleCrossScreenColor(at: newPoint, owner: owner)
+        } else {
+            crossScreenColorSamplerResult = nil
+        }
+    }
+
+    /// 清除本视图的取色预览，鼠标移到其他屏幕时由镜像屏幕调用。
+    private func clearColorSamplerPreview() {
+        guard colorSamplerPoint != .zero else { return }
+        let oldPoint = colorSamplerPoint
+        colorSamplerPoint = .zero
+        colorSamplerBitmap = nil
+        invalidateCursorPreview(oldCanvas: oldPoint, newCanvas: oldPoint, radius: 200)
+    }
+
+    /// 在本屏绘制取色预览标签，只使用鼠标事件中缓存的取色结果，绘制过程中不切换绘图上下文。
+    private func drawCrossScreenColorSamplerPreview() {
+        guard let point = crossScreenColorSamplerPoint, let result = crossScreenColorSamplerResult,
+              crossScreenColorSamplerOwner != nil
+        else { return }
+        drawColorSamplerLabel(result, at: point)
+    }
+
+    /// 持有方为取色器时处理本屏点击：左键把颜色设给持有方，右键或 Control 点击复制十六进制色值。
+    ///
+    /// - Parameters:
+    ///   - point: 本屏本地坐标下的点击位置
+    ///   - copyHex: 是否复制色值而不是设置绘制颜色
+    /// - Returns: 持有方为取色器、本次点击已被处理时返回 true
+    private func handleCrossScreenColorSamplerClick(at point: NSPoint, copyHex: Bool) -> Bool {
+        guard let owner = crossScreenColorSamplerOwner else { return false }
+        if let result = sampleCrossScreenColor(at: point, owner: owner) {
+            if copyHex {
+                // 复制色值到剪贴板，与持有方右键行为一致
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(result.hex, forType: .string)
+                showOverlayError(String(format: L("Copied %@"), result.hex))
+            } else {
+                // 颜色属于持有方的绘制状态，提示显示在用户正在操作的本屏
+                owner.applySampledColor(result.color)
+                owner.needsDisplay = true
+                showOverlayError(String(format: L("Set color %@"), result.hex))
+            }
+        }
+        // 键盘焦点交还持有方，保证后续快捷键作用在持有选区的屏幕上
+        owner.window?.makeKeyAndOrderFront(nil)
+        owner.window?.makeFirstResponder(owner)
+        return true
+    }
+
+    /// 读取本屏指定位置的颜色：本屏截图在下，远端选区内再叠加持有方的镜像标注，与本屏看到的效果一致。
+    ///
+    /// - Parameters:
+    ///   - point: 本屏本地坐标下的取色位置
+    ///   - owner: 跨屏选区持有方视图
+    /// - Returns: 取到的颜色与十六进制色值；位置超出截图或像素透明时返回 nil
+    private func sampleCrossScreenColor(at point: NSPoint, owner: OverlayView) -> (color: NSColor, hex: String)? {
+        guard bounds.width > 0, bounds.height > 0, bounds.contains(point), let screenshot = screenshotImage,
+              let cgImage = screenshot.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        else { return nil }
+        // 截图铺满整块屏幕，按视图点到截图像素的比例定位目标像素
+        let scaleX = CGFloat(cgImage.width) / bounds.width
+        let scaleY = CGFloat(cgImage.height) / bounds.height
+        let pixelX = floor(point.x * scaleX)
+        let pixelY = floor(point.y * scaleY)
+        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        // 关闭插值，并把目标像素平移到 1×1 画布原点，使视图坐标直接映射到该像素
+        ctx.interpolationQuality = .none
+        ctx.translateBy(x: -pixelX, y: -pixelY)
+        ctx.scaleBy(x: scaleX, y: scaleY)
+        let nsContext = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsContext
+        screenshot.draw(in: bounds, from: .zero, operation: .copy, fraction: 1.0)
+        // 远端选区内叠加持有方的标注
+        if remoteSelectionRect.contains(point) {
+            NSBezierPath(rect: remoteSelectionRect).setClip()
+            let transform = NSAffineTransform()
+            transform.translateX(by: crossScreenOwnerOffset.x, yBy: crossScreenOwnerOffset.y)
+            transform.concat()
+            owner.drawAnnotationsForExport(in: nsContext)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return Self.sampledColor(fromSinglePixelContext: ctx)
+    }
+
+    /// 持有方当前是否处于反转颜色状态。
+    ///
+    /// 覆盖层中只有反转颜色会产生图像变换撤销记录（裁剪、翻转、旋转仅在编辑器中可用），
+    /// 撤销栈中图像变换记录为奇数条即表示截图当前已反转。
+    private var isCrossScreenInversionActive: Bool {
+        guard !isEditorMode else { return false }
+        let transformCount = undoStack.reduce(0) { count, entry in
+            if case .imageTransform = entry { return count + 1 }
+            return count
+        }
+        return transformCount % 2 == 1
+    }
+
+    /// 本视图作为持有方时，把反转颜色状态同步给各镜像屏幕，使跨屏选区的两部分颜色一致。
+    private func syncCrossScreenInversionToMirrors() {
+        guard crossScreenMirrorViews.count > 0 else { return }
+        let inverted = isCrossScreenInversionActive
+        for mirror in crossScreenMirrorViews.allObjects where mirror.crossScreenOwnerView === self {
+            mirror.applyCrossScreenInversion(inverted)
+        }
+    }
+
+    /// 按持有方的反转状态切换本屏截图：反转时保存原图并替换为反色图，恢复时换回原图。
+    ///
+    /// - Parameter inverted: 持有方当前是否已反转颜色
+    private func applyCrossScreenInversion(_ inverted: Bool) {
+        if inverted {
+            // 已处于反转状态时不重复反转
+            guard crossScreenUninvertedScreenshot == nil, let original = screenshotImage,
+                  let invertedScreenshot = Self.invertedCopy(of: original)
+            else { return }
+            crossScreenUninvertedScreenshot = original
+            screenshotImage = invertedScreenshot
+        } else {
+            guard let original = crossScreenUninvertedScreenshot else { return }
+            crossScreenUninvertedScreenshot = nil
+            screenshotImage = original
+        }
+        colorSamplerBitmap = nil
+        needsDisplay = true
+    }
+
+    /// 按屏幕显示顺序把全部标注绘制到导出上下文：马赛克 → 聚光灯遮罩 → 其他标注。
+    ///
+    /// - Parameter context: 已平移到本视图本地坐标的导出绘制上下文
+    func drawAnnotationsForExport(in context: NSGraphicsContext) {
+        // 马赛克/模糊先画，保证其他标注始终位于其上方
+        for annotation in annotations where annotation.tool == .pixelate {
+            annotation.draw(in: context)
+        }
+        // 聚光灯遮罩覆盖高亮区域以外的选区部分
+        Annotation.drawHighlightDim(for: annotations, in: highlightDimBounds)
+        for annotation in annotations where annotation.tool != .pixelate {
+            annotation.draw(in: context)
+        }
+    }
+
+    // endregion
+
     // MARK: - Tool options API (used by ToolOptionsRowView)
 
     func activeStrokeWidthForTool(_ tool: AnnotationTool) -> CGFloat {
@@ -10614,6 +11114,15 @@ class OverlayView: NSView {
         snappedWindowImage = nil
         remoteSelectionRect = .zero
         remoteSelectionFullRect = .zero
+        // 遮罩视图会被复用，清掉本次会话的跨屏关联与预览状态
+        crossScreenOwnerView = nil
+        crossScreenOwnerOffset = .zero
+        crossScreenMirrorViews.removeAllObjects()
+        isForwardingPointerToCrossScreenOwner = false
+        crossScreenStampPreviewPoint = nil
+        crossScreenColorSamplerPoint = nil
+        crossScreenColorSamplerResult = nil
+        crossScreenUninvertedScreenshot = nil
         annotations.removeAll()
         undoStack.removeAll()
         redoStack.removeAll()

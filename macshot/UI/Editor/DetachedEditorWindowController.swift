@@ -704,7 +704,7 @@ private class AddCaptureOverlayHandler: NSObject, OverlayWindowControllerDelegat
     }
 
     func overlayDidConfirm(_ controller: OverlayWindowController, capturedImage: NSImage?, annotationData: CaptureAnnotationData?) {
-        let image = capturedImage ?? overlayCrossScreenImage(controller)
+        let image = capturedImage ?? overlayCrossScreenImage(controller, includeAnnotations: false)
         dismissOverlays()
         if let image = image {
             onCapture?(image)
@@ -765,7 +765,8 @@ private class AddCaptureOverlayHandler: NSObject, OverlayWindowControllerDelegat
     func overlayDidRemoteResizeSelection(_ controller: OverlayWindowController, globalRect: NSRect) {}
     func overlayDidFinishRemoteResize(_ controller: OverlayWindowController, globalRect: NSRect) {}
 
-    func overlayCrossScreenImage(_ controller: OverlayWindowController) -> NSImage? {
+    /// 编辑器"添加截图"流程选区确定后立即确认，覆盖层上不会产生标注，因此只拼接截图、忽略 includeAnnotations。
+    func overlayCrossScreenImage(_ controller: OverlayWindowController, includeAnnotations: Bool) -> NSImage? {
         let others = overlayControllers.filter { $0 !== controller && $0.remoteSelectionRect.width >= 1 }
         guard !others.isEmpty else { return nil }
         // Use AppDelegate's stitch method via direct replication (avoid tight coupling)

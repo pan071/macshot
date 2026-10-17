@@ -88,7 +88,12 @@ protocol OverlayWindowControllerDelegate: AnyObject {
     func overlayDidChangeSelection(_ controller: OverlayWindowController, globalRect: NSRect)
     func overlayDidRemoteResizeSelection(_ controller: OverlayWindowController, globalRect: NSRect)
     func overlayDidFinishRemoteResize(_ controller: OverlayWindowController, globalRect: NSRect)
-    func overlayCrossScreenImage(_ controller: OverlayWindowController) -> NSImage?
+    /// 拼接跨屏选区在各屏幕上的截图；选区未跨屏时返回 nil。
+    ///
+    /// - Parameters:
+    ///   - controller: 持有选区的遮罩控制器
+    ///   - includeAnnotations: 是否把持有方的标注合成到拼接图上；编辑器与可编辑历史需要不含标注的原图
+    func overlayCrossScreenImage(_ controller: OverlayWindowController, includeAnnotations: Bool) -> NSImage?
     func overlayDidChangeSnapMode(_ controller: OverlayWindowController)
     func overlayDidRequestRestoreLastSelection(_ controller: OverlayWindowController)
     /// 选区拖选、移动或缩放结束后回调，供外部按面积重新确定由哪块屏幕持有选区。
@@ -321,6 +326,31 @@ class OverlayWindowController {
         overlayView?.clearSelection()
     }
 
+    /// 设置本屏远端选区对应的持有方遮罩，用于镜像绘制标注与转发鼠标事件。
+    ///
+    /// - Parameter owner: 持有跨屏选区的遮罩控制器；本屏没有远端选区时传 nil
+    func setCrossScreenOwner(_ owner: OverlayWindowController?) {
+        // 持有方屏幕原点 - 本屏原点，即持有方本地坐标换算到本屏本地坐标的偏移量
+        let offset = owner.map {
+            NSPoint(x: $0.screen.frame.minX - screen.frame.minX, y: $0.screen.frame.minY - screen.frame.minY)
+        } ?? .zero
+        overlayView?.setCrossScreenOwner(owner?.overlayView, offset: offset)
+    }
+
+    /// 设置镜像显示本屏跨屏选区的其他屏幕遮罩。
+    ///
+    /// - Parameter mirrors: 当前存在远端选区的其他屏幕遮罩控制器
+    func setCrossScreenMirrors(_ mirrors: [OverlayWindowController]) {
+        overlayView?.setCrossScreenMirrorViews(mirrors.compactMap { $0.overlayView })
+    }
+
+    /// 按屏幕显示顺序把本屏持有的标注绘制到导出上下文，供跨屏拼接图合成标注。
+    ///
+    /// - Parameter context: 已平移到本屏本地坐标的导出绘制上下文
+    func drawAnnotationsForExport(in context: NSGraphicsContext) {
+        overlayView?.drawAnnotationsForExport(in: context)
+    }
+
     /// 当前遮罩持有的选区是否可以移交给其他屏幕的遮罩。
     var canHandOffSelection: Bool {
         overlayView?.canHandOffSelectionToAnotherScreen ?? false
@@ -522,8 +552,14 @@ class OverlayWindowController {
     }
 
     private func captureRegion() -> NSImage? {
-        return overlayDelegate?.overlayCrossScreenImage(self)
+        return overlayDelegate?.overlayCrossScreenImage(self, includeAnnotations: true)
             ?? overlayView?.captureSelectedRegion()
+    }
+
+    /// 截取不含标注的选区原图，跨屏选区使用拼接后的原图，供可编辑历史保存底图。
+    private func captureRegionRaw() -> NSImage? {
+        return overlayDelegate?.overlayCrossScreenImage(self, includeAnnotations: false)
+            ?? overlayView?.captureSelectedRegionRaw()
     }
 
     /// Snapshot editable history data, using a pre-captured raw image.
@@ -554,7 +590,7 @@ class OverlayWindowController {
         let hasAnnotations = view.annotations.contains(where: { $0.isMovable })
         guard hasAnnotations || editState.hasPostProcessing else { return nil }
         let rawImage: NSImage? = (editState.beautifyIsWindowSnap && snapWindowImg != nil)
-            ? snapWindowImg : view.captureSelectedRegionRaw()
+            ? snapWindowImg : captureRegionRaw()
         guard let rawImage else { return nil }
         return snapshotAnnotationData(rawImage: rawImage)
     }
@@ -660,7 +696,7 @@ extension OverlayWindowController: OverlayViewDelegate {
         let annotationData: CaptureAnnotationData?
         if hasAnnotations || hasEffects || hasBeautify {
             let rawImage: NSImage? = (beautifyCfg.isWindowSnap && snapWindowImg != nil)
-                ? snapWindowImg : overlayView?.captureSelectedRegionRaw()
+                ? snapWindowImg : captureRegionRaw()
             if let raw = rawImage {
                 annotationData = snapshotAnnotationData(rawImage: raw)
             } else {
@@ -905,7 +941,7 @@ extension OverlayWindowController: OverlayViewDelegate {
 
         // Use stitched cross-screen image if available, otherwise crop from single screen.
         let croppedImage: NSImage? =
-            overlayDelegate?.overlayCrossScreenImage(self)
+            overlayDelegate?.overlayCrossScreenImage(self, includeAnnotations: false)
             ?? {
                 guard let src = view.screenshotImage else { return nil }
                 // Render the crop into a concrete 8-bit bitmap now, so the editor
@@ -1056,7 +1092,7 @@ extension OverlayWindowController: OverlayViewDelegate {
         let annotationData: CaptureAnnotationData?
         if hasAnnotations || hasEffects || hasBeautify {
             let rawImage: NSImage? = (beautifyCfg.isWindowSnap && snapWindowImg != nil)
-                ? snapWindowImg : overlayView?.captureSelectedRegionRaw()
+                ? snapWindowImg : captureRegionRaw()
             if let raw = rawImage {
                 annotationData = snapshotAnnotationData(rawImage: raw)
             } else {
